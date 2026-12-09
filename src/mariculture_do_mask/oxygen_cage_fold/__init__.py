@@ -6,7 +6,7 @@ from .contracts import (
     OxygenFoldError,
     OxygenFoldResult,
 )
-from .service import OxygenCageFoldService
+from .service import OxygenCageFoldService, compute_step_fingerprint
 
 __all__ = [
     "CageAccumulatorRecord",
@@ -14,4 +14,5 @@ __all__ = [
     "OxygenCageFoldService",
     "OxygenFoldError",
     "OxygenFoldResult",
+    "compute_step_fingerprint",
 ]

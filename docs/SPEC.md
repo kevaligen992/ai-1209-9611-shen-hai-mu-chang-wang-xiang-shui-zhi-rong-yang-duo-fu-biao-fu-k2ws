@@ -37,7 +37,10 @@
 - `calibration_rules(version INTEGER PRIMARY KEY, rule_digest TEXT, params_json TEXT, active INTEGER, created_utc INTEGER)`
 - `ledger_meta(id INTEGER PRIMARY KEY CHECK (id = 1), lock_rev INTEGER NOT NULL, active_version INTEGER NOT NULL)`
 - `shard_commits(commit_id TEXT PRIMARY KEY, idempotency_key TEXT UNIQUE NOT NULL, cage_id TEXT NOT NULL, shard_id TEXT NOT NULL, window_epoch INTEGER NOT NULL, rule_version INTEGER NOT NULL, status TEXT NOT NULL, payload_json TEXT NOT NULL, fold_digest TEXT NOT NULL, created_utc INTEGER NOT NULL)`
-- `model_checkpoints(checkpoint_id INTEGER PRIMARY KEY AUTOINCREMENT, rule_version INTEGER NOT NULL, rule_digest TEXT NOT NULL, lock_rev INTEGER NOT NULL, respiration_rate REAL NOT NULL, salinity_coef REAL NOT NULL, current_coef REAL NOT NULL, momentum_json TEXT NOT NULL, active INTEGER NOT NULL, created_utc INTEGER NOT NULL)`
+- `model_checkpoints(checkpoint_id INTEGER PRIMARY KEY AUTOINCREMENT, rule_version INTEGER NOT NULL, rule_digest TEXT NOT NULL, fence_epoch INTEGER NOT NULL, lock_rev INTEGER NOT NULL, respiration_rate REAL NOT NULL, salinity_coef REAL NOT NULL, current_coef REAL NOT NULL, momentum_json TEXT NOT NULL, active INTEGER NOT NULL, created_utc INTEGER NOT NULL, step_count INTEGER NOT NULL DEFAULT 0, fence_json TEXT NOT NULL DEFAULT '{}', fold_digest TEXT NOT NULL DEFAULT '')`
+- `training_receipts(idempotency_key TEXT PRIMARY KEY, checkpoint_id INTEGER NOT NULL, lock_rev INTEGER NOT NULL, rule_version INTEGER NOT NULL, rule_digest TEXT NOT NULL, fence_epoch INTEGER NOT NULL, fold_digest TEXT NOT NULL, result_json TEXT NOT NULL, created_utc INTEGER NOT NULL)`
+
+`model_checkpoints` 保存完整续训态（`step_count`、动量、藻华围栏 `fence_json` 与 `fold_digest`）；协调器启动时按 `rule_version/rule_digest/fence_epoch` 对齐最新激活 checkpoint 恢复训练态，重启后从上次成功处继续。`training_receipts` 以 `idempotency_key` 幂等去重训练步，同一回执重放只返回首次结果，不会二次步进；提交失败时 checkpoint、`lock_rev` 与回执均保持不变。
 
 ## 4. HTTP API 端点规范
 
@@ -46,7 +49,7 @@
 | `GET` | `/healthz` | 健康探针，返回数据库模式与当前生效校准版本 |
 | `GET` | `/routes` | 返回所有可用 REST 路由清单 |
 | `POST` | `/api/v1/cages/ingest` | 接入分片浮标批次并执行滤除、折叠与幂等落账 |
-| `POST` | `/api/v1/cages/step` | 基于激活分片执行耗氧速率训练步进与藻华门控 |
+| `POST` | `/api/v1/cages/step` | 基于激活分片执行耗氧速率训练步进与藻华门控；请求体可选 `idempotency_key` 幂等回执，响应含 `deduplicated` |
 | `POST` | `/api/v1/calibration/rollback` | 回滚校准规则版本并隔离陈旧累积态与围栏 |
 | `POST` | `/api/v1/cages/retract` | 撤回迟到分片并重建网箱融合基线 |
 | `GET` | `/api/v1/cages/state` | 查询当前网箱模型参数、活跃分片与锁修订号 |

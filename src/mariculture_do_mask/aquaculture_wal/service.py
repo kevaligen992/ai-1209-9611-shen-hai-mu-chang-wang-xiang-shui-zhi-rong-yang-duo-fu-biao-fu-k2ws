@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 import uuid
 
 from .contracts import (
@@ -14,9 +14,12 @@ from .contracts import (
     CheckpointSnapshot,
     LedgerStateSnapshot,
     OptimisticLockConflictError,
+    PreparedTrainingStep,
     ShardCommitOutcome,
     ShardCommitRecord,
     ShardLedgerError,
+    TrainingCommitOutcome,
+    TrainingReceipt,
     compute_rule_digest,
 )
 
@@ -63,6 +66,21 @@ CREATE TABLE IF NOT EXISTS model_checkpoints (
     current_coef REAL NOT NULL,
     momentum_json TEXT NOT NULL,
     active INTEGER NOT NULL,
+    created_utc INTEGER NOT NULL,
+    step_count INTEGER NOT NULL DEFAULT 0,
+    fence_json TEXT NOT NULL DEFAULT '{}',
+    fold_digest TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS training_receipts (
+    idempotency_key TEXT PRIMARY KEY,
+    checkpoint_id INTEGER NOT NULL,
+    lock_rev INTEGER NOT NULL,
+    rule_version INTEGER NOT NULL,
+    rule_digest TEXT NOT NULL,
+    fence_epoch INTEGER NOT NULL,
+    fold_digest TEXT NOT NULL,
+    result_json TEXT NOT NULL,
     created_utc INTEGER NOT NULL
 );
 """
@@ -90,6 +108,7 @@ class AquacultureWalStore:
 
     def _init_schema(self, initial_params: Mapping[str, float] | None) -> None:
         self._conn.executescript(_SCHEMA_SQL)
+        self._migrate_schema()
         meta = self._conn.execute("SELECT lock_rev, fence_epoch, active_version FROM ledger_meta WHERE id = 1").fetchone()
         if meta is not None:
             return
@@ -114,6 +133,22 @@ class AquacultureWalStore:
         except Exception:
             self._conn.execute("ROLLBACK")
             raise
+
+    def _migrate_schema(self) -> None:
+        """Add resume/receipt columns to pre-existing ledgers without losing data."""
+        existing = {
+            str(row[1])
+            for row in self._conn.execute("PRAGMA table_info(model_checkpoints)").fetchall()
+        }
+        for column, decl in (
+            ("step_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("fence_json", "TEXT NOT NULL DEFAULT '{}'"),
+            ("fold_digest", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            if column not in existing:
+                self._conn.execute(
+                    f"ALTER TABLE model_checkpoints ADD COLUMN {column} {decl}"
+                )
 
     def _begin_immediate(self) -> None:
         self._conn.execute("BEGIN IMMEDIATE")
@@ -157,6 +192,7 @@ class AquacultureWalStore:
 
     @staticmethod
     def _row_to_checkpoint(row: sqlite3.Row) -> CheckpointSnapshot:
+        keys = row.keys()
         return CheckpointSnapshot(
             checkpoint_id=int(row["checkpoint_id"]),
             rule_version=int(row["rule_version"]),
@@ -168,6 +204,23 @@ class AquacultureWalStore:
             current_coef=float(row["current_coef"]),
             momentum_json=str(row["momentum_json"]),
             active=bool(row["active"]),
+            created_utc=int(row["created_utc"]),
+            step_count=int(row["step_count"]) if "step_count" in keys else 0,
+            fence_json=str(row["fence_json"]) if "fence_json" in keys else "{}",
+            fold_digest=str(row["fold_digest"]) if "fold_digest" in keys else "",
+        )
+
+    @staticmethod
+    def _row_to_receipt(row: sqlite3.Row) -> TrainingReceipt:
+        return TrainingReceipt(
+            idempotency_key=str(row["idempotency_key"]),
+            checkpoint_id=int(row["checkpoint_id"]),
+            lock_rev=int(row["lock_rev"]),
+            rule_version=int(row["rule_version"]),
+            rule_digest=str(row["rule_digest"]),
+            fence_epoch=int(row["fence_epoch"]),
+            fold_digest=str(row["fold_digest"]),
+            result_json=str(row["result_json"]),
             created_utc=int(row["created_utc"]),
         )
 
@@ -381,6 +434,9 @@ class AquacultureWalStore:
         current_coef: float,
         momentum: Mapping[str, float],
         expected_lock_rev: int,
+        step_count: int = 0,
+        fence_state: Mapping[str, object] | None = None,
+        fold_digest: str = "",
     ) -> CheckpointSnapshot:
         """Persist an active respiration-rate checkpoint bound to the active version."""
         self._begin_immediate()
@@ -395,35 +451,193 @@ class AquacultureWalStore:
                 )
             if rule_version != int(meta["active_version"]) or fence_epoch != int(meta["fence_epoch"]):
                 raise CalibrationVersionError("cannot save checkpoint for inactive rule version or epoch")
+            ckpt = self._insert_checkpoint(
+                current_rev + 1,
+                rule_version,
+                rule_digest,
+                fence_epoch,
+                respiration_rate,
+                salinity_coef,
+                current_coef,
+                momentum,
+                step_count,
+                fence_state,
+                fold_digest,
+            )
+            self._conn.execute("COMMIT")
+            return ckpt
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+
+    def _insert_checkpoint(
+        self,
+        lock_rev: int,
+        rule_version: int,
+        rule_digest: str,
+        fence_epoch: int,
+        respiration_rate: float,
+        salinity_coef: float,
+        current_coef: float,
+        momentum: Mapping[str, float],
+        step_count: int,
+        fence_state: Mapping[str, object] | None,
+        fold_digest: str,
+    ) -> CheckpointSnapshot:
+        self._conn.execute("UPDATE model_checkpoints SET active = 0 WHERE active = 1")
+        cur = self._conn.execute(
+            """
+            INSERT INTO model_checkpoints(
+                rule_version, rule_digest, fence_epoch, lock_rev,
+                respiration_rate, salinity_coef, current_coef,
+                momentum_json, active, created_utc,
+                step_count, fence_json, fold_digest
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+            """,
+            (
+                rule_version,
+                rule_digest,
+                fence_epoch,
+                lock_rev,
+                float(respiration_rate),
+                float(salinity_coef),
+                float(current_coef),
+                json.dumps(dict(momentum), sort_keys=True),
+                int(time.time()),
+                int(step_count),
+                json.dumps(dict(fence_state or {}), sort_keys=True),
+                str(fold_digest),
+            ),
+        )
+        self._conn.execute("UPDATE ledger_meta SET lock_rev = ? WHERE id = 1", (lock_rev,))
+        row = self._conn.execute(
+            "SELECT * FROM model_checkpoints WHERE checkpoint_id = ?",
+            (int(cur.lastrowid),),
+        ).fetchone()
+        return self._row_to_checkpoint(row)
+
+    def get_training_receipt(self, idempotency_key: str) -> TrainingReceipt | None:
+        """Return a previously committed training receipt, if any."""
+        row = self._conn.execute(
+            "SELECT * FROM training_receipts WHERE idempotency_key = ?",
+            (idempotency_key,),
+        ).fetchone()
+        return self._row_to_receipt(row) if row is not None else None
+
+    def commit_training_step(
+        self,
+        idempotency_key: str,
+        prep: PreparedTrainingStep,
+        expected_lock_rev: int,
+        expected_version: int,
+        expected_epoch: int,
+        dedup_fold_digest: str = "",
+    ) -> TrainingCommitOutcome:
+        """Atomically persist one training checkpoint and its idempotency receipt.
+
+        All validation, checkpoint insertion, lock revision bump and receipt write
+        happen inside a single ``BEGIN IMMEDIATE`` transaction, so a failed or
+        replayed training submission never leaves a half-applied checkpoint.
+        ``dedup_fold_digest`` narrows deduplication to identical inputs once the
+        committed fold digest is derived from the whole active ledger.
+        """
+        if not idempotency_key.strip():
+            raise ShardLedgerError("idempotency_key cannot be empty")
+        self._begin_immediate()
+        try:
+            existing = self._conn.execute(
+                "SELECT * FROM training_receipts WHERE idempotency_key = ?",
+                (idempotency_key,),
+            ).fetchone()
+            meta = self._conn.execute(
+                "SELECT lock_rev, fence_epoch, active_version FROM ledger_meta WHERE id = 1"
+            ).fetchone()
+            current_rev = int(meta["lock_rev"])
+            active_version = int(meta["active_version"])
+            active_epoch = int(meta["fence_epoch"])
+            if existing is not None:
+                same_inputs = (
+                    not dedup_fold_digest
+                    or str(existing["fold_digest"]) == dedup_fold_digest
+                )
+                if not same_inputs:
+                    raise ShardLedgerError(
+                        "idempotency_key was already committed with a different training input"
+                    )
+                ckpt_row = self._conn.execute(
+                    "SELECT * FROM model_checkpoints WHERE checkpoint_id = ?",
+                    (int(existing["checkpoint_id"]),),
+                ).fetchone()
+                self._conn.execute("COMMIT")
+                return TrainingCommitOutcome(
+                    checkpoint=self._row_to_checkpoint(ckpt_row),
+                    receipt=self._row_to_receipt(existing),
+                    deduplicated=True,
+                )
+            if current_rev != expected_lock_rev:
+                raise OptimisticLockConflictError(
+                    f"lock_rev mismatch on training commit: expected {expected_lock_rev}, actual {current_rev}"
+                )
+            if (
+                prep.rule_version != active_version
+                or expected_version != active_version
+                or prep.fence_epoch != active_epoch
+                or expected_epoch != active_epoch
+                or prep.rule_digest != self._row_to_rule(
+                    self._conn.execute(
+                        "SELECT * FROM calibration_rules WHERE version = ?",
+                        (active_version,),
+                    ).fetchone(),
+                    active_epoch,
+                ).rule_digest
+            ):
+                raise CalibrationVersionError(
+                    "cannot commit training step for inactive rule version or epoch"
+                )
             new_rev = current_rev + 1
-            self._conn.execute("UPDATE model_checkpoints SET active = 0 WHERE active = 1")
+            ckpt = self._insert_checkpoint(
+                new_rev,
+                prep.rule_version,
+                prep.rule_digest,
+                prep.fence_epoch,
+                prep.respiration_rate,
+                prep.salinity_coef,
+                prep.current_coef,
+                prep.momentum,
+                prep.step_count,
+                prep.fence_state,
+                prep.fold_digest,
+            )
+            result_json = json.dumps(dict(prep.result), sort_keys=True, ensure_ascii=False)
             cur = self._conn.execute(
                 """
-                INSERT INTO model_checkpoints(
-                    rule_version, rule_digest, fence_epoch, lock_rev,
-                    respiration_rate, salinity_coef, current_coef,
-                    momentum_json, active, created_utc
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                INSERT INTO training_receipts(
+                    idempotency_key, checkpoint_id, lock_rev, rule_version,
+                    rule_digest, fence_epoch, fold_digest, result_json, created_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    rule_version,
-                    rule_digest,
-                    fence_epoch,
+                    idempotency_key,
+                    ckpt.checkpoint_id,
                     new_rev,
-                    float(respiration_rate),
-                    float(salinity_coef),
-                    float(current_coef),
-                    json.dumps(dict(momentum), sort_keys=True),
+                    prep.rule_version,
+                    prep.rule_digest,
+                    prep.fence_epoch,
+                    prep.fold_digest,
+                    result_json,
                     int(time.time()),
                 ),
             )
-            self._conn.execute("UPDATE ledger_meta SET lock_rev = ? WHERE id = 1", (new_rev,))
-            self._conn.execute("COMMIT")
-            row = self._conn.execute(
-                "SELECT * FROM model_checkpoints WHERE checkpoint_id = ?",
-                (int(cur.lastrowid),),
+            receipt_row = self._conn.execute(
+                "SELECT * FROM training_receipts WHERE idempotency_key = ?",
+                (idempotency_key,),
             ).fetchone()
-            return self._row_to_checkpoint(row)
+            self._conn.execute("COMMIT")
+            return TrainingCommitOutcome(
+                checkpoint=ckpt,
+                receipt=self._row_to_receipt(receipt_row),
+                deduplicated=False,
+            )
         except Exception:
             self._conn.execute("ROLLBACK")
             raise
@@ -434,11 +648,12 @@ class AquacultureWalStore:
             "SELECT lock_rev, fence_epoch, active_version FROM ledger_meta WHERE id = 1"
         ).fetchone()
         rule = self.get_active_rule()
-        shard_rows = self._conn.execute(
-            "SELECT * FROM shard_commits ORDER BY created_utc ASC, commit_id ASC"
+        active_rows = self._conn.execute(
+            "SELECT * FROM shard_commits WHERE status = 'ACTIVE' ORDER BY created_utc ASC, commit_id ASC"
         ).fetchall()
-        active_shards = tuple(self._row_to_shard(r) for r in shard_rows if r["status"] == "ACTIVE")
-        retracted_shards = tuple(self._row_to_shard(r) for r in shard_rows if r["status"] == "RETRACTED")
+        retracted_rows = self._conn.execute(
+            "SELECT * FROM shard_commits WHERE status = 'RETRACTED' ORDER BY created_utc ASC, commit_id ASC"
+        ).fetchall()
         ckpt_row = self._conn.execute(
             "SELECT * FROM model_checkpoints WHERE active = 1 ORDER BY checkpoint_id DESC LIMIT 1"
         ).fetchone()
@@ -446,8 +661,43 @@ class AquacultureWalStore:
             lock_rev=int(meta["lock_rev"]),
             fence_epoch=int(meta["fence_epoch"]),
             active_rule=rule,
-            active_shards=active_shards,
-            retracted_shards=retracted_shards,
+            active_shards=tuple(self._row_to_shard(r) for r in active_rows),
+            retracted_shards=tuple(self._row_to_shard(r) for r in retracted_rows),
+            retracted_shard_count=len(retracted_rows),
             latest_checkpoint=self._row_to_checkpoint(ckpt_row) if ckpt_row else None,
             journal_mode=self._journal_mode,
         )
+
+    def iter_active_shard_rows(self, after_rowid: int = 0, max_rowid: int | None = None) -> Iterator[sqlite3.Row]:
+        """Stream active shard rows within an optional rowid window."""
+        upper = "AND rowid <= ?" if max_rowid is not None else ""
+        params: tuple[Any, ...] = (int(after_rowid),)
+        if max_rowid is not None:
+            params = (int(after_rowid), int(max_rowid))
+        return iter(self._conn.execute(
+            f"SELECT rowid AS _rowid, * FROM shard_commits "
+            f"WHERE status = 'ACTIVE' AND rowid > ? {upper} ORDER BY rowid ASC, commit_id ASC",
+            params,
+        ))
+
+    def get_active_shard_max_rowid(self) -> int:
+        """Return the newest active shard insertion rowid (0 when empty)."""
+        row = self._conn.execute(
+            "SELECT COALESCE(MAX(rowid), 0) FROM shard_commits WHERE status = 'ACTIVE'"
+        ).fetchone()
+        return int(row[0]) if row is not None else 0
+
+    def get_active_rule_and_lock(self) -> tuple[CalibrationRuleSet, int, int]:
+        """Return (active rule, lock_rev, fence_epoch) from a single consistent read."""
+        meta = self._conn.execute(
+            "SELECT lock_rev, fence_epoch, active_version FROM ledger_meta WHERE id = 1"
+        ).fetchone()
+        if meta is None:
+            raise ShardLedgerError("ledger_meta row missing")
+        row = self._conn.execute(
+            "SELECT * FROM calibration_rules WHERE version = ?",
+            (int(meta["active_version"]),),
+        ).fetchone()
+        if row is None:
+            raise CalibrationVersionError("active calibration rule row missing")
+        return self._row_to_rule(row, int(meta["fence_epoch"])), int(meta["lock_rev"]), int(meta["fence_epoch"])

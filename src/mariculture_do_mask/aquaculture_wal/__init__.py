@@ -6,9 +6,12 @@ from .contracts import (
     CheckpointSnapshot,
     LedgerStateSnapshot,
     OptimisticLockConflictError,
+    PreparedTrainingStep,
     ShardCommitOutcome,
     ShardCommitRecord,
     ShardLedgerError,
+    TrainingCommitOutcome,
+    TrainingReceipt,
     compute_rule_digest,
 )
 from .service import AquacultureWalStore
@@ -20,8 +23,11 @@ __all__ = [
     "CheckpointSnapshot",
     "LedgerStateSnapshot",
     "OptimisticLockConflictError",
+    "PreparedTrainingStep",
     "ShardCommitOutcome",
     "ShardCommitRecord",
     "ShardLedgerError",
+    "TrainingCommitOutcome",
+    "TrainingReceipt",
     "compute_rule_digest",
 ]

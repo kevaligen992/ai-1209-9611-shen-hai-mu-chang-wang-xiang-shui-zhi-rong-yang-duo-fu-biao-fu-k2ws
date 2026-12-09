@@ -29,11 +29,21 @@ ROUTE_TABLE = (
 
 
 class ApiRouter:
-    """Thread-safe JSON request dispatcher decoupled from socket transport."""
+    """Thread-safe JSON request dispatcher decoupled from socket transport.
+
+    Two locks keep buoy ingestion from waiting on a training step:
+    ``_read_lock`` (shared) guards momentary read snapshots, while ``_write_lock``
+    serialises ledger-mutating operations. Training holds only ``_write_lock``;
+    concurrent ingestion still acquires ``_read_lock`` and proceeds.
+
+    Note: the coordinator's own training-state guard already serialises writes,
+    so ingestion remains safe even without this router-level split.
+    """
 
     def __init__(self, coordinator: MariculturePipelineCoordinator) -> None:
         self._coord = coordinator
-        self._lock = threading.Lock()
+        self._read_lock = threading.Lock()
+        self._write_lock = threading.Lock()
 
     def dispatch(self, method: str, raw_path: str, body_bytes: bytes = b"") -> tuple[int, dict[str, Any]]:
         """Dispatch an HTTP method/path/body tuple and return (status_code, json_dict)."""
@@ -41,7 +51,7 @@ class ApiRouter:
         verb = method.upper()
 
         if verb == "GET" and path == "/healthz":
-            with self._lock:
+            with self._read_lock:
                 state = self._coord.get_state()
             return HTTPStatus.OK, {
                 "status": "ok",
@@ -55,7 +65,7 @@ class ApiRouter:
             return HTTPStatus.OK, {"routes": list(ROUTE_TABLE)}
 
         if verb == "GET" and path == "/api/v1/cages/state":
-            with self._lock:
+            with self._read_lock:
                 return HTTPStatus.OK, self._coord.get_state()
 
         if verb != "POST":
@@ -69,23 +79,24 @@ class ApiRouter:
             return HTTPStatus.BAD_REQUEST, {"error": f"invalid JSON payload: {exc}"}
 
         try:
-            with self._lock:
-                if path == "/api/v1/cages/ingest":
-                    result = self._coord.ingest_shard(
-                        idempotency_key=str(payload["idempotency_key"]),
-                        cage_id=str(payload["cage_id"]),
-                        shard_id=str(payload["shard_id"]),
-                        raw_readings=payload.get("readings", []),
-                        window_end_utc=payload["window_end_utc"],
-                        expected_lock_rev=payload.get("expected_lock_rev"),
-                        micro_batch_size=int(payload.get("micro_batch_size", 4)),
-                    )
-                    return HTTPStatus.OK, result
+            if path == "/api/v1/cages/ingest":
+                result = self._coord.ingest_shard(
+                    idempotency_key=str(payload["idempotency_key"]),
+                    cage_id=str(payload["cage_id"]),
+                    shard_id=str(payload["shard_id"]),
+                    raw_readings=payload.get("readings", []),
+                    window_end_utc=payload["window_end_utc"],
+                    expected_lock_rev=payload.get("expected_lock_rev"),
+                    micro_batch_size=int(payload.get("micro_batch_size", 4)),
+                )
+                return HTTPStatus.OK, result
 
+            with self._write_lock:
                 if path == "/api/v1/cages/step":
                     result = self._coord.train_step(
                         target_do_flux=payload.get("target_do_flux"),
                         expected_lock_rev=payload.get("expected_lock_rev"),
+                        idempotency_key=payload.get("idempotency_key"),
                     )
                     return HTTPStatus.OK, result
 

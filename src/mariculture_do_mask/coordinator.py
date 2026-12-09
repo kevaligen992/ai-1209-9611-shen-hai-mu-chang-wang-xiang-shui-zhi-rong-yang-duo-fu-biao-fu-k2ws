@@ -5,9 +5,16 @@ from __future__ import annotations
 from dataclasses import asdict
 import json
 from pathlib import Path
+import threading
 from typing import Any, Iterable, Mapping
 
+from mariculture_do_mask.algal_anomaly_gate.contracts import AlgalFenceState
 from mariculture_do_mask.algal_anomaly_gate.service import AlgalAnomalyGateService
+from mariculture_do_mask.aquaculture_wal.contracts import (
+    OptimisticLockConflictError,
+    PreparedTrainingStep,
+    ShardLedgerError,
+)
 from mariculture_do_mask.aquaculture_wal.service import AquacultureWalStore
 from mariculture_do_mask.buoy_probe_intake.contracts import (
     BuoyReadingInput,
@@ -18,8 +25,12 @@ from mariculture_do_mask.buoy_probe_intake.service import (
     parse_utc_timestamp,
 )
 from mariculture_do_mask.oxygen_cage_fold.contracts import OxygenFoldResult
-from mariculture_do_mask.oxygen_cage_fold.service import OxygenCageFoldService
+from mariculture_do_mask.oxygen_cage_fold.service import (
+    OxygenCageFoldService,
+    compute_step_fingerprint,
+)
 from mariculture_do_mask.salinity_parity_check.service import SalinityParityCheckService
+from mariculture_do_mask.tide_grad_stepper.contracts import RespirationModelState
 from mariculture_do_mask.tide_grad_stepper.service import TideGradStepperService
 from mariculture_do_mask.zero_weight_filter.service import ZeroWeightFilterService
 
@@ -66,9 +77,59 @@ class MariculturePipelineCoordinator:
         self.gate = AlgalAnomalyGateService()
         self.parity = SalinityParityCheckService()
 
+        # Guards the in-memory training state and training/calibration sequences.
+        # Only training and calibration take this lock; buoy ingestion never does,
+        # so concurrent reporting proceeds while a step is being computed.
+        self._train_lock = threading.RLock()
+        # Guards WAL write transactions only (short critical sections). Ingestion
+        # and training commit through this lock and retry a bounded number of
+        # times on optimistic-lock conflicts.
+        self._ledger_lock = threading.RLock()
+        self._commit_retries = 8
+
         active_rule = self.wal.get_active_rule()
-        self._model_state = self.stepper.initial_state(active_rule)
-        self._fence_state = self.gate.initial_fence(active_rule)
+        self._model_state, self._fence_state = self._restore_training_state(active_rule)
+
+    def _restore_training_state(self, rule) -> tuple[RespirationModelState, AlgalFenceState]:
+        """Reload the last committed checkpoint so restarts resume, not reset."""
+        ledger = self.wal.get_ledger_state()
+        ckpt = ledger.latest_checkpoint
+        if ckpt is None:
+            return self.stepper.initial_state(rule), self.gate.initial_fence(rule)
+        if (
+            ckpt.rule_version != rule.version
+            or ckpt.rule_digest != rule.rule_digest
+            or ckpt.fence_epoch != rule.fence_epoch
+        ):
+            # A checkpoint bound to a superseded rule/epoch must never leak into
+            # the active epoch; start clean instead of replaying stale momentum.
+            return self.stepper.initial_state(rule), self.gate.initial_fence(rule)
+        momentum = json.loads(ckpt.momentum_json) if ckpt.momentum_json else {}
+        model_state = RespirationModelState(
+            respiration_rate=float(ckpt.respiration_rate),
+            salinity_coef=float(ckpt.salinity_coef),
+            current_coef=float(ckpt.current_coef),
+            mom_resp=float(momentum.get("mom_resp", 0.0)),
+            mom_sal=float(momentum.get("mom_sal", 0.0)),
+            mom_cur=float(momentum.get("mom_cur", 0.0)),
+            step_count=int(ckpt.step_count),
+            rule_version=ckpt.rule_version,
+            rule_digest=ckpt.rule_digest,
+            fence_epoch=ckpt.fence_epoch,
+        )
+        try:
+            fence_payload = json.loads(ckpt.fence_json) if ckpt.fence_json else {}
+        except json.JSONDecodeError:
+            fence_payload = {}
+        fence_state = AlgalFenceState(
+            rule_version=rule.version,
+            rule_digest=rule.rule_digest,
+            fence_epoch=rule.fence_epoch,
+            baseline_flux=float(fence_payload.get("baseline_flux", 0.0)),
+            ewma_bloom_score=float(fence_payload.get("ewma_bloom_score", 0.0)),
+            evaluated_cages=int(fence_payload.get("evaluated_cages", 0)),
+        )
+        return model_state, fence_state
 
     def close(self) -> None:
         """Release SQLite WAL resources."""
@@ -83,6 +144,24 @@ class MariculturePipelineCoordinator:
                 out.append(self.intake.build_reading(item))
         return out
 
+    def _commit_shard_with_retry(self, expected_lock_rev: int | None, **kwargs: Any):
+        """Commit a shard under the ledger lock, retrying transient rev conflicts."""
+        explicit = expected_lock_rev is not None
+        kwargs["expected_lock_rev"] = (
+            self.wal.get_ledger_state().lock_rev if not explicit else int(expected_lock_rev)
+        )
+        last_error: Exception | None = None
+        for _ in range(self._commit_retries):
+            with self._ledger_lock:
+                try:
+                    return self.wal.commit_shard(**kwargs)
+                except OptimisticLockConflictError as exc:
+                    last_error = exc
+                    if explicit:
+                        raise
+                    kwargs["expected_lock_rev"] = self.wal.get_ledger_state().lock_rev
+        raise last_error if last_error is not None else ShardLedgerError("shard commit retry exhausted")
+
     def ingest_shard(
         self,
         idempotency_key: str,
@@ -96,8 +175,6 @@ class MariculturePipelineCoordinator:
         """Normalize, mask, fold, and idempotently commit one buoy shard."""
         end_utc = window_end_utc if isinstance(window_end_utc, int) else parse_utc_timestamp(window_end_utc)[0]
         rule = self.wal.get_active_rule()
-        ledger = self.wal.get_ledger_state()
-        lock_rev = ledger.lock_rev if expected_lock_rev is None else int(expected_lock_rev)
 
         cfg = TidalSliceConfig(
             window_seconds=int(self._cfg.get("tidal_window_seconds", 3600)),
@@ -120,7 +197,8 @@ class MariculturePipelineCoordinator:
             expected_epoch=rule.fence_epoch,
         )
         window_epoch = end_utc // cfg.window_seconds
-        outcome = self.wal.commit_shard(
+        outcome = self._commit_shard_with_retry(
+            expected_lock_rev,
             idempotency_key=idempotency_key,
             cage_id=cage_id,
             shard_id=shard_id,
@@ -128,7 +206,6 @@ class MariculturePipelineCoordinator:
             rule_version=rule.version,
             payload=merged_fold.to_payload(),
             fold_digest=merged_fold.fold_digest,
-            expected_lock_rev=lock_rev,
         )
         return {
             "commit_id": outcome.record.commit_id,
@@ -145,36 +222,73 @@ class MariculturePipelineCoordinator:
             "global_oxygen_flux": merged_fold.global_oxygen_flux,
         }
 
-    def _rebuild_active_fold(self) -> OxygenFoldResult:
-        ledger = self.wal.get_ledger_state()
-        rule = ledger.active_rule
-        matching_folds: list[OxygenFoldResult] = []
-        for shard in ledger.active_shards:
-            payload = json.loads(shard.payload_json)
-            if (
-                int(payload.get("rule_version", -1)) == rule.version
-                and str(payload.get("rule_digest", "")) == rule.rule_digest
-                and int(payload.get("fence_epoch", -1)) == rule.fence_epoch
-            ):
-                matching_folds.append(self.fold_svc.fold_from_payload(payload))
+    def _fold_active_shards(
+        self,
+        rule,
+        after_rowid: int = 0,
+        max_rowid: int | None = None,
+    ) -> OxygenFoldResult:
+        """Fold active shard rows matching the rule, streaming from the ledger."""
+
+        def _matching_folds():
+            for shard in self.wal.iter_active_shard_rows(after_rowid, max_rowid):
+                payload = json.loads(shard["payload_json"])
+                if (
+                    int(payload.get("rule_version", -1)) == rule.version
+                    and str(payload.get("rule_digest", "")) == rule.rule_digest
+                    and int(payload.get("fence_epoch", -1)) == rule.fence_epoch
+                ):
+                    yield self.fold_svc.fold_from_payload(payload)
+
         return self.fold_svc.merge_folds(
-            matching_folds,
+            _matching_folds(),
             expected_version=rule.version,
             expected_digest=rule.rule_digest,
             expected_epoch=rule.fence_epoch,
         )
 
-    def train_step(
-        self,
-        target_do_flux: float | None = None,
-        expected_lock_rev: int | None = None,
-    ) -> dict[str, Any]:
-        """Evaluate algal gate and run one clipped respiration-rate step over active shards."""
-        ledger = self.wal.get_ledger_state()
-        rule = ledger.active_rule
-        lock_rev = ledger.lock_rev if expected_lock_rev is None else int(expected_lock_rev)
-        merged_fold = self._rebuild_active_fold()
+    def _rebuild_active_fold(self, ledger=None) -> OxygenFoldResult:
+        rule = ledger.active_rule if ledger is not None else self.wal.get_active_rule()
+        if ledger is not None:
+            def _from_snapshot():
+                for shard in ledger.active_shards:
+                    payload = json.loads(shard.payload_json)
+                    if (
+                        int(payload.get("rule_version", -1)) == rule.version
+                        and str(payload.get("rule_digest", "")) == rule.rule_digest
+                        and int(payload.get("fence_epoch", -1)) == rule.fence_epoch
+                    ):
+                        yield self.fold_svc.fold_from_payload(payload)
 
+            return self.fold_svc.merge_folds(
+                _from_snapshot(),
+                expected_version=rule.version,
+                expected_digest=rule.rule_digest,
+                expected_epoch=rule.fence_epoch,
+            )
+        return self._fold_active_shards(rule)
+
+    def _compute_step(
+        self,
+        rule,
+        target_do_flux: float | None,
+    ) -> tuple[OxygenFoldResult, Any, Any, RespirationModelState, Any, int]:
+        """Fold the active ledger and apply the gate + stepper purely in memory.
+
+        Returns the merged fold, decision, outcome, next model/fence, and the
+        newest active-shard rowid included in the fold.
+        """
+        snapshot_rowid = self.wal.get_active_shard_max_rowid()
+        merged_fold = self._fold_active_shards(rule, max_rowid=snapshot_rowid)
+        return self._apply_step_on_fold(rule, merged_fold, target_do_flux, snapshot_rowid)
+
+    def _apply_step_on_fold(
+        self,
+        rule,
+        merged_fold: OxygenFoldResult,
+        target_do_flux: float | None,
+        snapshot_rowid: int,
+    ) -> tuple[OxygenFoldResult, Any, Any, RespirationModelState, Any, int]:
         gate_decision = self.gate.evaluate_fold(
             merged_fold,
             self._model_state,
@@ -182,8 +296,6 @@ class MariculturePipelineCoordinator:
             rule,
             auto_reset_stale=True,
         )
-        self._fence_state = gate_decision.updated_fence
-
         step_outcome = self.stepper.step_from_fold(
             self._model_state,
             merged_fold,
@@ -192,27 +304,148 @@ class MariculturePipelineCoordinator:
             auto_reset_stale=True,
             anomaly_attenuation=gate_decision.effective_attenuation,
         )
-        self._model_state = step_outcome.updated_state
-
-        ckpt = self.wal.save_checkpoint(
-            rule_version=rule.version,
-            rule_digest=rule.rule_digest,
-            fence_epoch=rule.fence_epoch,
-            respiration_rate=self._model_state.respiration_rate,
-            salinity_coef=self._model_state.salinity_coef,
-            current_coef=self._model_state.current_coef,
-            momentum={
-                "mom_resp": self._model_state.mom_resp,
-                "mom_sal": self._model_state.mom_sal,
-                "mom_cur": self._model_state.mom_cur,
-            },
-            expected_lock_rev=lock_rev,
+        return (
+            merged_fold,
+            gate_decision,
+            step_outcome,
+            step_outcome.updated_state,
+            gate_decision.updated_fence,
+            snapshot_rowid,
         )
+
+    def train_step(
+        self,
+        target_do_flux: float | None = None,
+        expected_lock_rev: int | None = None,
+        idempotency_key: str | None = None,
+        commit: bool = True,
+    ) -> dict[str, Any]:
+        """Evaluate algal gate and run one clipped respiration-rate step over active shards.
+
+        The step is computed purely in memory, then persisted together with its
+        idempotency receipt in one ``BEGIN IMMEDIATE`` transaction. A failed
+        commit therefore leaves both the respiration value and the ledger at the
+        last successful checkpoint. Replaying the same ``idempotency_key`` over
+        identical inputs returns the stored receipt instead of stepping twice.
+
+        Training computes outside the ledger lock, so concurrent buoys keep
+        committing. At commit time the ledger revision is re-checked under the
+        lock; if late shards landed meanwhile the step is recomputed and folded
+        in, guaranteeing training includes every reading committed before it and
+        avoiding an unbounded optimistic-lock race.
+        """
+        with self._train_lock:
+            explicit = expected_lock_rev is not None
+            rule, snap_rev, _ = self.wal.get_active_rule_and_lock()
+            (
+                merged_fold,
+                gate_decision,
+                step_outcome,
+                next_model,
+                next_fence,
+                snap_rowid,
+            ) = self._compute_step(rule, target_do_flux)
+            fold_digest = merged_fold.fold_digest
+
+            result = self._step_result(
+                merged_fold, gate_decision, step_outcome, next_model, snap_rev, fold_digest
+            )
+
+            if not commit:
+                self._model_state = next_model
+                self._fence_state = next_fence
+                result["checkpoint_id"] = None
+                return result
+
+            with self._ledger_lock:
+                rule, commit_rev, _ = self.wal.get_active_rule_and_lock()
+                if commit_rev != snap_rev:
+                    # Late shards arrived during the out-of-lock computation.
+                    # Fold only the delta (not the whole ledger) under the ledger
+                    # lock so ingestion pauses for a single incremental merge.
+                    delta = self._fold_active_shards(rule, after_rowid=snap_rowid)
+                    merged_fold, gate_decision, step_outcome, next_model, next_fence, snap_rowid = (
+                        self._apply_step_on_fold(
+                            rule,
+                            self.fold_svc.merge_folds(
+                                [merged_fold, delta],
+                                expected_version=rule.version,
+                                expected_digest=rule.rule_digest,
+                                expected_epoch=rule.fence_epoch,
+                            ),
+                            target_do_flux,
+                            self.wal.get_active_shard_max_rowid(),
+                        )
+                    )
+                    fold_digest = merged_fold.fold_digest
+                    result = self._step_result(
+                        merged_fold, gate_decision, step_outcome, next_model, commit_rev, fold_digest
+                    )
+                use_rev = commit_rev if not explicit else int(expected_lock_rev)
+
+                key = (
+                    idempotency_key
+                    if idempotency_key is not None
+                    else f"step-{rule.version}-{next_model.step_count}-{merged_fold.fold_digest[:12]}"
+                )
+                if commit and idempotency_key is not None:
+                    fold_digest = compute_step_fingerprint(fold_digest, target_do_flux)
+                prep = PreparedTrainingStep(
+                    rule_version=rule.version,
+                    rule_digest=rule.rule_digest,
+                    fence_epoch=rule.fence_epoch,
+                    respiration_rate=next_model.respiration_rate,
+                    salinity_coef=next_model.salinity_coef,
+                    current_coef=next_model.current_coef,
+                    momentum={
+                        "mom_resp": next_model.mom_resp,
+                        "mom_sal": next_model.mom_sal,
+                        "mom_cur": next_model.mom_cur,
+                    },
+                    step_count=next_model.step_count,
+                    fence_state=asdict(next_fence),
+                    fold_digest=fold_digest,
+                    result={k: v for k, v in result.items()},
+                )
+                outcome = self.wal.commit_training_step(
+                    idempotency_key=key,
+                    prep=prep,
+                    expected_lock_rev=use_rev,
+                    expected_version=rule.version,
+                    expected_epoch=rule.fence_epoch,
+                    dedup_fold_digest=fold_digest,
+                )
+
+            if outcome.deduplicated:
+                replay = json.loads(outcome.receipt.result_json)
+                replay["checkpoint_id"] = outcome.receipt.checkpoint_id
+                replay["lock_rev"] = outcome.receipt.lock_rev
+                replay["deduplicated"] = True
+                self._model_state = self._state_from_checkpoint(outcome.checkpoint, rule)
+                self._fence_state = self._fence_from_checkpoint(outcome.checkpoint, rule)
+                return replay
+
+            # Only adopt the new training state after the ledger commit succeeded.
+            self._model_state = next_model
+            self._fence_state = next_fence
+            result["checkpoint_id"] = outcome.checkpoint.checkpoint_id
+            result["lock_rev"] = outcome.checkpoint.lock_rev
+            result["receipt_lock_rev"] = outcome.receipt.lock_rev
+            return result
+
+    @staticmethod
+    def _step_result(
+        merged_fold: OxygenFoldResult,
+        gate_decision,
+        step_outcome,
+        next_model: RespirationModelState,
+        lock_rev: int,
+        fold_digest: str,
+    ) -> dict[str, Any]:
         return {
-            "checkpoint_id": ckpt.checkpoint_id,
-            "lock_rev": ckpt.lock_rev,
-            "rule_version": rule.version,
-            "fence_epoch": rule.fence_epoch,
+            "lock_rev": lock_rev,
+            "rule_version": next_model.rule_version,
+            "fence_epoch": next_model.fence_epoch,
             "active_count": merged_fold.active_count,
             "fold_digest": merged_fold.fold_digest,
             "effective_attenuation": gate_decision.effective_attenuation,
@@ -220,10 +453,44 @@ class MariculturePipelineCoordinator:
             "raw_grad_norm": step_outcome.raw_grad_norm,
             "clipped_grad_norm": step_outcome.clipped_grad_norm,
             "skipped_empty": step_outcome.skipped_empty,
-            "respiration_rate": self._model_state.respiration_rate,
-            "salinity_coef": self._model_state.salinity_coef,
-            "current_coef": self._model_state.current_coef,
+            "respiration_rate": next_model.respiration_rate,
+            "salinity_coef": next_model.salinity_coef,
+            "current_coef": next_model.current_coef,
+            "step_count": next_model.step_count,
+            "step_fingerprint": fold_digest,
+            "deduplicated": False,
         }
+
+    @staticmethod
+    def _state_from_checkpoint(ckpt, rule) -> RespirationModelState:
+        momentum = json.loads(ckpt.momentum_json) if ckpt.momentum_json else {}
+        return RespirationModelState(
+            respiration_rate=float(ckpt.respiration_rate),
+            salinity_coef=float(ckpt.salinity_coef),
+            current_coef=float(ckpt.current_coef),
+            mom_resp=float(momentum.get("mom_resp", 0.0)),
+            mom_sal=float(momentum.get("mom_sal", 0.0)),
+            mom_cur=float(momentum.get("mom_cur", 0.0)),
+            step_count=int(ckpt.step_count),
+            rule_version=ckpt.rule_version,
+            rule_digest=ckpt.rule_digest,
+            fence_epoch=ckpt.fence_epoch,
+        )
+
+    @staticmethod
+    def _fence_from_checkpoint(ckpt, rule) -> AlgalFenceState:
+        try:
+            payload = json.loads(ckpt.fence_json) if ckpt.fence_json else {}
+        except json.JSONDecodeError:
+            payload = {}
+        return AlgalFenceState(
+            rule_version=rule.version,
+            rule_digest=rule.rule_digest,
+            fence_epoch=rule.fence_epoch,
+            baseline_flux=float(payload.get("baseline_flux", 0.0)),
+            ewma_bloom_score=float(payload.get("ewma_bloom_score", 0.0)),
+            evaluated_cages=int(payload.get("evaluated_cages", 0)),
+        )
 
     def update_calibration(
         self,
@@ -231,10 +498,11 @@ class MariculturePipelineCoordinator:
         expected_lock_rev: int | None = None,
     ) -> dict[str, Any]:
         """Register a new calibration rule version and isolate stale accumulators."""
-        lock_rev = self.wal.get_ledger_state().lock_rev if expected_lock_rev is None else int(expected_lock_rev)
-        new_rule, new_rev = self.wal.register_rule_version(param_overrides, expected_lock_rev=lock_rev)
-        self._model_state = self.stepper.reset_for_rule(self._model_state, new_rule)
-        self._fence_state = self.gate.reset_fence(new_rule)
+        with self._train_lock:
+            lock_rev = self.wal.get_ledger_state().lock_rev if expected_lock_rev is None else int(expected_lock_rev)
+            new_rule, new_rev = self.wal.register_rule_version(param_overrides, expected_lock_rev=lock_rev)
+            self._model_state = self.stepper.reset_for_rule(self._model_state, new_rule)
+            self._fence_state = self.gate.reset_fence(new_rule)
         return {
             "rule_version": new_rule.version,
             "rule_digest": new_rule.rule_digest,
@@ -249,10 +517,11 @@ class MariculturePipelineCoordinator:
         expected_lock_rev: int | None = None,
     ) -> dict[str, Any]:
         """Roll back calibration rules and isolate all stale momentum and fence caches."""
-        lock_rev = self.wal.get_ledger_state().lock_rev if expected_lock_rev is None else int(expected_lock_rev)
-        rolled_rule, new_rev = self.wal.rollback_to_version(target_version, expected_lock_rev=lock_rev)
-        self._model_state = self.stepper.reset_for_rule(self._model_state, rolled_rule)
-        self._fence_state = self.gate.reset_fence(rolled_rule)
+        with self._train_lock:
+            lock_rev = self.wal.get_ledger_state().lock_rev if expected_lock_rev is None else int(expected_lock_rev)
+            rolled_rule, new_rev = self.wal.rollback_to_version(target_version, expected_lock_rev=lock_rev)
+            self._model_state = self.stepper.reset_for_rule(self._model_state, rolled_rule)
+            self._fence_state = self.gate.reset_fence(rolled_rule)
         return {
             "rolled_back_to_version": rolled_rule.version,
             "rule_digest": rolled_rule.rule_digest,
@@ -267,9 +536,10 @@ class MariculturePipelineCoordinator:
         expected_lock_rev: int | None = None,
     ) -> dict[str, Any]:
         """Retract a late/corrupted shard and recompute active cage fold summary."""
-        lock_rev = self.wal.get_ledger_state().lock_rev if expected_lock_rev is None else int(expected_lock_rev)
-        count, new_rev = self.wal.retract_shard(shard_id, expected_lock_rev=lock_rev)
-        rebuilt = self._rebuild_active_fold()
+        with self._train_lock:
+            lock_rev = self.wal.get_ledger_state().lock_rev if expected_lock_rev is None else int(expected_lock_rev)
+            count, new_rev = self.wal.retract_shard(shard_id, expected_lock_rev=lock_rev)
+            rebuilt = self._rebuild_active_fold()
         return {
             "shard_id": shard_id,
             "retracted_count": count,
@@ -280,7 +550,10 @@ class MariculturePipelineCoordinator:
 
     def get_state(self) -> dict[str, Any]:
         """Return read-consistent ledger and model diagnostics."""
-        ledger = self.wal.get_ledger_state()
+        with self._train_lock:
+            ledger = self.wal.get_ledger_state()
+            model_state = self._model_state
+            fence_state = self._fence_state
         return {
             "journal_mode": ledger.journal_mode,
             "lock_rev": ledger.lock_rev,
@@ -288,8 +561,8 @@ class MariculturePipelineCoordinator:
             "active_rule": asdict(ledger.active_rule),
             "active_shard_count": len(ledger.active_shards),
             "retracted_shard_count": len(ledger.retracted_shards),
-            "model_state": asdict(self._model_state),
-            "fence_state": asdict(self._fence_state),
+            "model_state": asdict(model_state),
+            "fence_state": asdict(fence_state),
         }
 
     def run_demo(self) -> dict[str, Any]:

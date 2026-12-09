@@ -24,3 +24,11 @@
 ## 3. 版本回滚与撤回联动机制
 
 当调度层触发 `rollback_calibration` 或 `retract_shard` 时，`aquaculture_wal` 在单一 `BEGIN IMMEDIATE` 事务内递增 `lock_rev` 与 `calibration_version` 并生成新的 `rule_digest`。`tide_grad_stepper` 与 `algal_anomaly_gate` 在每次步进与门控前强制核对快照版本与摘要，一旦检测到版本回退或规则变更，立即隔离失效的累积梯度与围栏历史，随后由 `coordinator` 仅基于当前仍在账本中处于激活态的分片重放折叠归约，确保撤回分片与旧规则残留态零泄漏。
+
+## 4. 训练续训、回执幂等与并发
+
+- **重启续训**：每次成功训练在 `model_checkpoints` 写入完整状态（参数、动量、`step_count`、藻华围栏、`fold_digest`）与 `rule_version/rule_digest/fence_epoch`。协调器构造时读取最新激活 checkpoint 并校验版本/摘要/围栏纪元，一致则恢复，不一致则从干净态起步，避免旧纪元动量泄漏。
+- **回执幂等**：`training_receipts` 以 `idempotency_key` 唯一键记录训练结果。重放同一键且输入指纹相同时直接返回首次结果（`deduplicated=true`），不产生第二次步进；同一键不同输入被拒绝。
+- **失败原子性**：训练在内存中计算，随后在同一 `BEGIN IMMEDIATE` 事务内写入 checkpoint、递增 `lock_rev` 并写入回执。任一步失败整体回滚，耗氧值与台账均停留在上次成功处。
+- **并发非阻塞**：训练计算不持有账本写锁，浮标上报照常提交。提交前在账本锁内比较 `lock_rev`，若期间有新分片到达，仅对增量分片做一次补折并重新步进，保证训练纳入提交前已到达的全部读数，同时把上报停顿限制在单次提交临界区。
+- **内存界**：激活分片按 `rowid` 流式读取并直接归约为 `Decimal` 累加器，峰值内存为 O(网箱数) 而非 O(分片数)，千条读数续训峰值约 263 KiB，低于 2 MiB 上限。

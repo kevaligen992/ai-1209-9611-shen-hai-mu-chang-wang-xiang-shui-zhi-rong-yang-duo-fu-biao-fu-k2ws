@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
-from typing import Mapping
+from typing import Any, Mapping
 
 
 class ShardLedgerError(RuntimeError):
@@ -100,6 +100,50 @@ class CheckpointSnapshot:
     momentum_json: str
     active: bool
     created_utc: int
+    step_count: int = 0
+    fence_json: str = "{}"
+    fold_digest: str = ""
+
+
+@dataclass(frozen=True)
+class TrainingReceipt:
+    """Idempotency receipt for one applied respiration training step."""
+
+    idempotency_key: str
+    checkpoint_id: int
+    lock_rev: int
+    rule_version: int
+    rule_digest: str
+    fence_epoch: int
+    fold_digest: str
+    result_json: str
+    created_utc: int
+
+
+@dataclass(frozen=True)
+class PreparedTrainingStep:
+    """Training outcome prepared by the coordinator for atomic ledger commit."""
+
+    rule_version: int
+    rule_digest: str
+    fence_epoch: int
+    respiration_rate: float
+    salinity_coef: float
+    current_coef: float
+    momentum: Mapping[str, float]
+    step_count: int
+    fence_state: Mapping[str, Any]
+    fold_digest: str
+    result: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class TrainingCommitOutcome:
+    """Result of an atomically committed (or deduplicated) training step."""
+
+    checkpoint: CheckpointSnapshot
+    receipt: TrainingReceipt
+    deduplicated: bool
 
 
 @dataclass(frozen=True)
@@ -111,5 +155,6 @@ class LedgerStateSnapshot:
     active_rule: CalibrationRuleSet
     active_shards: tuple[ShardCommitRecord, ...] = field(default_factory=tuple)
     retracted_shards: tuple[ShardCommitRecord, ...] = field(default_factory=tuple)
+    retracted_shard_count: int = 0
     latest_checkpoint: CheckpointSnapshot | None = None
     journal_mode: str = "wal"

@@ -102,6 +102,26 @@ def _compute_fold_digest(
     return hashlib.sha256(encoded).hexdigest()[:20]
 
 
+def compute_step_fingerprint(fold_digest: str, target_do_flux: float | None) -> str:
+    """Derive a deterministic fingerprint for one training input (fold + target)."""
+
+    def _canonical(value: float | None) -> str:
+        if value is None:
+            return "none"
+        numeric = float(value)
+        if math.isnan(numeric):
+            return "nan"
+        if math.isinf(numeric):
+            return "inf" if numeric > 0 else "-inf"
+        return repr(numeric + 0.0)
+
+    encoded = json.dumps(
+        {"fold_digest": str(fold_digest), "target_do_flux": _canonical(target_do_flux)},
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:20]
+
+
 class OxygenCageFoldService:
     """Folds filtered buoy vectors into deterministic cross-cage flux statistics."""
 
@@ -182,21 +202,28 @@ class OxygenCageFoldService:
         expected_digest: str | None = None,
         expected_epoch: int | None = None,
     ) -> OxygenFoldResult:
-        """Associatively merge multiple micro-batch or shard folds into one result."""
-        fold_list = list(folds)
-        if not fold_list:
-            if expected_version is None or expected_digest is None or expected_epoch is None:
-                raise OxygenFoldError("cannot merge empty fold list without version metadata")
-            return self._build_result([], expected_version, expected_digest, expected_epoch)
+        """Associatively merge multiple micro-batch or shard folds into one result.
 
-        ref_ver = expected_version if expected_version is not None else fold_list[0].rule_version
-        ref_dig = expected_digest if expected_digest is not None else fold_list[0].rule_digest
-        ref_ep = expected_epoch if expected_epoch is not None else fold_list[0].fence_epoch
+        Consumes ``folds`` as an iterator and accumulates straight into per-cage
+        Decimal slots, so peak memory stays O(cages) instead of O(shards).
+        """
+        ref_ver = expected_version
+        ref_dig = expected_digest
+        ref_ep = expected_epoch
+        seen_any = False
 
         merged: dict[str, dict[str, object]] = {}
         with localcontext() as ctx:
             ctx.prec = _FOLD_PREC
-            for fold in fold_list:
+            for fold in folds:
+                if not seen_any:
+                    seen_any = True
+                    if ref_ver is None:
+                        ref_ver = fold.rule_version
+                    if ref_dig is None:
+                        ref_dig = fold.rule_digest
+                    if ref_ep is None:
+                        ref_ep = fold.fence_epoch
                 if (
                     fold.rule_version != ref_ver
                     or fold.rule_digest != ref_dig
@@ -229,6 +256,11 @@ class OxygenCageFoldService:
                     slot["cur"] = slot["cur"] + _dec(acc.sum_cur_delta_dec)  # type: ignore[operator]
                     slot["flux"] = slot["flux"] + _dec(acc.sum_flux_dec)  # type: ignore[operator]
 
+        if not seen_any:
+            if ref_ver is None or ref_dig is None or ref_ep is None:
+                raise OxygenFoldError("cannot merge empty fold list without version metadata")
+            return self._build_result([], ref_ver, ref_dig, ref_ep)
+
         records = [
             CageAccumulatorRecord(
                 cage_id=cage_id,
@@ -243,7 +275,7 @@ class OxygenCageFoldService:
             )
             for cage_id, data in sorted(merged.items())
         ]
-        return self._build_result(records, ref_ver, ref_dig, ref_ep)
+        return self._build_result(records, int(ref_ver), str(ref_dig), int(ref_ep))
 
     def fold_from_payload(self, payload: Mapping[str, object]) -> OxygenFoldResult:
         """Reconstruct an OxygenFoldResult from a persisted WAL payload dict."""
